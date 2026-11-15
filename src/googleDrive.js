@@ -22,6 +22,9 @@ const TOKEN_KEY = 'hibi-drive-token';
 const TOKEN_EXPIRY_KEY = 'hibi-drive-token-expiry';
 
 let tokenClient = null;
+// GISはポップアップが開けなかった時などに callback ではなく error_callback を呼ぶ。
+// それを受けないと、待っている側が永遠に返ってこない(雲ボタンが無反応になる原因だった)。
+let pendingErrorHandler = null;
 // Restore from localStorage on load so a page reload / app relaunch doesn't
 // lose the connection (the token still self-expires after ~1hr either way).
 let accessToken = localStorage.getItem(TOKEN_KEY) || null;
@@ -57,6 +60,11 @@ function getClient() {
       client_id: CLIENT_ID,
       scope: SCOPE,
       callback: () => {}, // overridden per-call below
+      error_callback: (err) => {
+        const h = pendingErrorHandler;
+        pendingErrorHandler = null;
+        if (h) h(err);
+      },
     });
   }
   return tokenClient;
@@ -70,7 +78,9 @@ export function connectDrive() {
   return new Promise((resolve, reject) => {
     const client = getClient();
     if (!client) { reject(new Error('GOOGLE_SCRIPT_NOT_LOADED')); return; }
+    pendingErrorHandler = (err) => reject(err);
     client.callback = (resp) => {
+      pendingErrorHandler = null;
       if (resp.error) { reject(resp); return; }
       accessToken = resp.access_token;
       tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
@@ -101,12 +111,17 @@ export function ensureDriveConnection() {
     if (!wasDriveConnectedBefore()) { reject(new Error('NOT_CONNECTED')); return; }
     const client = getClient();
     if (!client) { reject(new Error('GOOGLE_SCRIPT_NOT_LOADED')); return; }
+    // iPhoneでは裏での取り直しに返事が来ないことがある。10秒で見切って失敗にする。
+    let settled = false;
+    const finish = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); pendingErrorHandler = null; fn(v); };
+    const timer = setTimeout(() => finish(reject, new Error('REFRESH_TIMEOUT')), 10000);
+    pendingErrorHandler = (err) => finish(reject, err);
     client.callback = (resp) => {
-      if (resp.error) { reject(resp); return; }
+      if (resp.error) { finish(reject, resp); return; }
       accessToken = resp.access_token;
       tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
       persistToken();
-      resolve(true);
+      finish(resolve, true);
     };
     client.requestAccessToken({ prompt: '' });
   });

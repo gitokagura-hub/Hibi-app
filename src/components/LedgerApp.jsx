@@ -4,6 +4,8 @@ import { compressPhoto } from "../ledgerStore";
 import { ChevronLeft, CloudUpload, Plus, Share, Trash2 } from "lucide-react";
 import { useLedger, productNo, sumCosts, sumQty, sumQtyWhere, isSample, notSample, sumAmount, toLiters, CHARGE_TYPES, chargeLabel } from "../ledgerStore";
 import TimelessBottomNav from "./TimelessBottomNav";
+import { ensureDriveReady, backupNamedDataToDrive } from "../googleDrive";
+import { getBackupStatus, setBackupStatus, BACKUP_STATUS_EVENT } from "../driveAutoBackup";
 
 /**
  * Ledger（酒類台帳）。承認済みのモック(ledger-mock.html)のレイアウトをそのまま実装する。
@@ -1040,28 +1042,47 @@ function Total() {
   const [editingCount, setEditingCount] = useState(null);
   const [countInput, setCountInput] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
-  const [backupMessage, setBackupMessage] = useState("");
+  const [backupStatus, setBackupStatusState] = useState(() => getBackupStatus("ledger"));
+
+  // 自動・手動どちらのバックアップ結果もここに届く。
+  useEffect(() => {
+    const onStatus = (e) => { if (e.detail?.key === "ledger") setBackupStatusState(getBackupStatus("ledger")); };
+    window.addEventListener(BACKUP_STATUS_EVENT, onStatus);
+    return () => window.removeEventListener(BACKUP_STATUS_EVENT, onStatus);
+  }, []);
 
   // 台帳だけのバックアップ。Driveの ledger-backup.json を今すぐ書き換える。
-  // 自動保存は「変更から1分操作が止まったら」なので、確実に残したいときに押す。
+  // Driveの取り直しはタップの流れの中で呼ばないとiPhoneで止められるので、
+  // ensureDriveReady() の前に await を挟まない。
   async function handleBackup() {
     if (backupBusy) return;
-    setBackupMessage("");
     setBackupBusy(true);
     try {
-      const { ensureDriveReady, backupNamedDataToDrive } = await import("../googleDrive");
       if (!(await ensureDriveReady())) {
-        setBackupMessage("先にGoogle Driveと連携してください");
+        setBackupStatus("ledger", { ok: false, reason: "NOT_CONNECTED" });
         return;
       }
       await backupNamedDataToDrive("ledger-backup.json", "hibi-drive-ledger-file-id", data);
-      setBackupMessage(`バックアップ完了（${new Date().toLocaleString("ja-JP")}）`);
+      setBackupStatus("ledger", { ok: true });
     } catch {
-      setBackupMessage("バックアップに失敗しました。もう一度お試しください。");
+      setBackupStatus("ledger", { ok: false, reason: "FAILED" });
     } finally {
       setBackupBusy(false);
     }
   }
+
+  function backupLine() {
+    if (backupBusy) return { text: "Backing up…", bad: false };
+    if (!backupStatus) return { text: "No backup yet", bad: true };
+    const d = new Date(backupStatus.at);
+    const when = `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+    if (backupStatus.ok) return { text: `Last backup ${when}`, bad: false };
+    return {
+      text: backupStatus.reason === "NOT_CONNECTED" ? `Drive disconnected · ${when}` : `Backup failed · ${when}`,
+      bad: true,
+    };
+  }
+  const bl = backupLine();
 
   const grand = useMemo(() => {
     let pQty = 0, pAmt = 0, pL = 0, sQty = 0, sAmt = 0, sL = 0, smpQty = 0, stockQty = 0, stockL = 0, counted = 0, hasCounted = false;
@@ -1118,7 +1139,7 @@ function Total() {
           <CloudUpload size={17} />
         </button>
       </div>
-      {backupMessage && <p className="px-5 pb-2 text-[11px] text-ink-sub">{backupMessage}</p>}
+      <p className={`px-5 pb-2 text-[11px] ${bl.bad ? "text-red-600" : "text-ink-sub"}`}>{bl.text}</p>
       <div className="h-px bg-app-line mx-5" />
 
       {byBrand.map((g) => {

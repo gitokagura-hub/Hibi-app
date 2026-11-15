@@ -1,45 +1,69 @@
 /**
  * Google Driveへの自動バックアップ(デバウンス方式)。
  *
- * これまでDriveバックアップは「Settings画面の手動ボタンを押した時だけ」動いていた。
- * 押し忘れると、その間の変更はD1(クラウドDB)にしか残らず、Driveには反映されない。
- * D1は普段確実に動くが、「Driveにも常に最新の控えがある」という安心感のために、
- * データが変わってからしばらく操作が止まったタイミングで自動的にも書き込む。
+ * データが変わってから DEBOUNCE_MS 操作が止まったら1回だけ書き込む。
+ * iPhoneはアプリを閉じるとタイマーが止まるため、画面が隠れた瞬間(閉じる・
+ * 別アプリへ切り替え)にも、待っている分をすぐ書き込む。
  *
- * 使い方: 各storeのuseEffect([data])の中で scheduleAutoBackup('brains', data) を呼ぶだけ。
- * 実際の書き込みは、直近の呼び出しから DEBOUNCE_MS 経っても新しい呼び出しが
- * 来なければ1回だけ実行される(Drive APIを叩きすぎないため)。Driveが未連携なら
- * 何もしない(エラーも出さない)。
+ * 結果(成功/失敗と時刻)は backupStatus に残し、画面に出せるようにする。
+ * 以前は失敗しても何も残らず、10月末から控えが止まっていたのに気づけなかった。
  */
 
 import { isDriveConnected, ensureDriveReady, wasDriveConnectedBefore } from './googleDrive';
 
 const DEBOUNCE_MS = 60 * 1000; // 1分操作が止まったら書き込む
+const STATUS_PREFIX = 'hibi-backup-status-';
+export const BACKUP_STATUS_EVENT = 'hibi-backup-status';
 const timers = {};
-// 各app内で最新のバックアップ対象を保持しておき、書き込み直前に集める。
 const pending = {};
 
-// 実際のDrive書き込み関数は呼び出し元から渡してもらう(googleDrive.jsのbackupDataToDriveや、
-// アプリ専用の保存関数など、appごとに形が違う可能性があるため)。
+export function getBackupStatus(key) {
+  try {
+    return JSON.parse(localStorage.getItem(STATUS_PREFIX + key)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setBackupStatus(key, status) {
+  const value = { ...status, at: Date.now() };
+  try { localStorage.setItem(STATUS_PREFIX + key, JSON.stringify(value)); } catch {}
+  try { window.dispatchEvent(new CustomEvent(BACKUP_STATUS_EVENT, { detail: { key, ...value } })); } catch {}
+}
+
+async function run(key) {
+  const job = pending[key];
+  delete pending[key];
+  if (timers[key]) { clearTimeout(timers[key]); delete timers[key]; }
+  if (!job) return;
+  if (!(await ensureDriveReady())) {
+    setBackupStatus(key, { ok: false, reason: 'NOT_CONNECTED' });
+    return;
+  }
+  try {
+    await job.writeFn(job.data);
+    setBackupStatus(key, { ok: true });
+  } catch {
+    setBackupStatus(key, { ok: false, reason: 'FAILED' });
+  }
+}
+
 export function scheduleAutoBackup(key, data, writeFn) {
-  // 一度も連携していないなら何もしない。トークンが切れているだけの場合は、
-  // 実際の書き込み直前に ensureDriveReady() で取り直すので、ここでは弾かない。
+  // 一度も連携していないなら何もしない。
   if (!isDriveConnected() && !wasDriveConnectedBefore()) return;
   pending[key] = { data, writeFn };
   if (timers[key]) clearTimeout(timers[key]);
-  timers[key] = setTimeout(async () => {
-    const job = pending[key];
-    delete pending[key];
-    delete timers[key];
-    if (!job) return;
-    // 1時間でトークンが切れている場合、以前はここで静かに諦めてバックアップが
-    // 取られないままになっていた。まず裏で再接続を試みる。
-    if (!(await ensureDriveReady())) return;
-    try {
-      await job.writeFn(job.data);
-    } catch {
-      // オフラインやトークン切れ等。次の変更時に再度スケジュールされるので、
-      // ここで無理にリトライはしない(手動の「バックアップする」ボタンも引き続き使える)。
-    }
-  }, DEBOUNCE_MS);
+  timers[key] = setTimeout(() => run(key), DEBOUNCE_MS);
+}
+
+// 待っている分を今すぐ全部書き込む。
+export function flushAutoBackups() {
+  Object.keys(pending).forEach((key) => run(key));
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushAutoBackups();
+  });
+  window.addEventListener('pagehide', flushAutoBackups);
 }
