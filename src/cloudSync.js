@@ -32,6 +32,44 @@ export async function saveCloud(app, data) {
 }
 
 /**
+ * 版(rev)つきの読み書き。いまは台帳だけが使う。
+ * 送るとき手元の版を添え、クラウドがそれより新しければサーバーは受け取らず409を返す。
+ */
+export function versionedRemote(app) {
+  const url = `${API_BASE}/api/data/${app}`;
+  const auth = { Authorization: `Bearer ${API_TOKEN}` };
+  async function call(u, init, ms) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms); // 返事が無いまま待ち続けない
+    try {
+      const res = await fetch(u, { ...init, signal: ctl.signal });
+      if (!res.ok && res.status !== 409) throw new Error(`cloud: ${res.status}`);
+      return { status: res.status, body: await res.json() };
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  return {
+    async get() {
+      const { body } = await call(url, { headers: auth }, 60000);
+      return { found: body.found, data: body.data, rev: body.updated_at || 0 };
+    },
+    async rev() {
+      const { body } = await call(`${url}?meta=1`, { headers: auth }, 15000);
+      return body.updated_at || 0;
+    },
+    async put(data, rev) {
+      const { status, body } = await call(url, {
+        method: "PUT",
+        headers: { ...auth, "Content-Type": "application/json", "X-Base-Rev": String(rev || 0) },
+        body: JSON.stringify(data),
+      }, 90000);
+      return status === 409 ? { conflict: true } : { ok: true, rev: body.updated_at };
+    },
+  };
+}
+
+/**
  * 起動時に1回呼ぶ。クラウドにデータがあればそれを、無ければローカルの既存データを
  * アップロードした上でローカルデータを返す。どちらもエラー時はローカルデータのまま進む
  * （オフラインでも壊れないように）。

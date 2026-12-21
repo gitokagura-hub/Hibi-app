@@ -19,6 +19,13 @@ import { getBackupStatus, setBackupStatus, BACKUP_STATUS_EVENT } from "../driveA
  * 商品マスタでのみ編集し、仕入・販売の個々の行では変更させない。
  */
 
+// 編集画面で実際に変えた項目だけを取り出す。編集中に別の端末の変更が届いても、
+// 触っていない項目まで開いたときの古い値に戻さないため。
+function changedFields(before, after) {
+  const norm = (v) => JSON.stringify(v === undefined || v === null ? "" : v);
+  return Object.fromEntries(Object.entries(after).filter(([k, v]) => norm(before[k]) !== norm(v)));
+}
+
 // 商品の状態。写真の上に重ねて出す。soldOut は以前のデータの形なので読めるようにする。
 function statusOf(p) {
   if (p.status === "sold" || p.status === "soon") return p.status;
@@ -613,7 +620,7 @@ function NowOnSale() {
         <ProductSheet
           product={editing}
           onCancel={() => setEditing(null)}
-          onSave={(v) => { updateProduct(editing.id, v); setEditing(null); }}
+          onSave={(v) => { updateProduct(editing.id, changedFields(editing, v)); setEditing(null); }}
           onDelete={(id) => { deleteProduct(id); setEditing(null); }}
         />
       )}
@@ -1280,6 +1287,7 @@ function Row({ k, v, big }) {
 // ===== 全体 =====
 export default function LedgerApp({ onHome }) {
   const [tab, setTab] = useState("now");
+  const { unsaved, retrySync } = useLedger();
 
   // 開いたときと、下のタブを切り替えたときは必ず先頭から見せる。
   // 前の画面のスクロール位置が残ると、途中から開いたように見えるため。
@@ -1300,6 +1308,12 @@ export default function LedgerApp({ onHome }) {
       <div className="text-center pt-8 px-5">
         <h1 className="font-serif text-[22px] tracking-[0.3em] indent-[0.3em]">LEDGER</h1>
         <div className="h-px bg-app-line mt-3.5" />
+        {/* クラウドへの保存に失敗しているときだけ出す。押すとすぐ送り直す。 */}
+        {unsaved && (
+          <button onClick={retrySync} className="w-full py-2.5 text-xs font-semibold text-red-600">
+            Not saved to cloud · Retry
+          </button>
+        )}
       </div>
 
       {tab === "now" && <NowOnSale />}

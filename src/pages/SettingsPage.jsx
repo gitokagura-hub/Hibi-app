@@ -3,6 +3,7 @@ import { Layout } from "../components";
 import { useData } from "../dataStore";
 import { isDriveConfigured, isDriveConnected, wasDriveConnectedBefore, connectDrive, disconnectDrive, ensureDriveConnection, backupDataToDrive, restoreDataFromDrive, restoreNamedDataFromDrive } from "../googleDrive";
 import { saveCloud } from "../cloudSync";
+import { idbStorage as ledgerStorage } from "../ledgerSync";
 import { isTeamConfigured, isTeamConnected, connectTeam, disconnectTeam, getAuthorName, setAuthorName } from "../googleSheets";
 import { useConfirm } from "../components/ConfirmModal";
 import { isPushSupported, wasPushSubscribedBefore, notificationPermission, subscribeToPush, unsubscribeFromPush, resetServiceWorker } from "../pushNotifications";
@@ -72,8 +73,14 @@ export default function SettingsPage({ setTab }) {
       if (!ok) return;
       // 端末内とクラウドの両方を書き換えてから読み込み直す。片方だけだと、
       // 起動時の照合でもう片方に上書きし返されてしまう。
-      localStorage.setItem(t.storageKey, JSON.stringify(restored));
-      await saveCloud(t.cloud, restored).catch(() => {});
+      if (t.key === "ledger") {
+        // 台帳はクラウドを書き換え、端末の控えを消して取り直させる。
+        await saveCloud(t.cloud, restored);
+        await ledgerStorage.clear();
+      } else {
+        localStorage.setItem(t.storageKey, JSON.stringify(restored));
+        await saveCloud(t.cloud, restored).catch(() => {});
+      }
       setRestoreMessage(`${t.label}を${when}の状態に戻しました。読み込み直します。`);
       setTimeout(() => window.location.reload(), 800);
     } catch (err) {

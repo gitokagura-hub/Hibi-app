@@ -20,7 +20,7 @@ function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, PUT, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Base-Rev",
   };
 }
 
@@ -236,13 +236,18 @@ export default {
     }
 
     if (request.method === "GET") {
-      const row = await env.DB.prepare("SELECT json FROM app_data WHERE app = ?")
+      // ?meta=1 は版だけを返す。中身(台帳は写真込みで約3MB)を毎回取らずに済む。
+      if (url.searchParams.get("meta")) {
+        const m = await env.DB.prepare("SELECT updated_at FROM app_data WHERE app = ?").bind(app).first();
+        return json({ found: Boolean(m), updated_at: m ? m.updated_at : 0 });
+      }
+      const row = await env.DB.prepare("SELECT json, updated_at FROM app_data WHERE app = ?")
         .bind(app)
         .first();
       if (!row) {
-        return json({ found: false, data: null });
+        return json({ found: false, data: null, updated_at: 0 });
       }
-      return json({ found: true, data: JSON.parse(row.json) });
+      return json({ found: true, data: JSON.parse(row.json), updated_at: row.updated_at });
     }
 
     if (request.method === "PUT") {
@@ -251,6 +256,22 @@ export default {
         body = await request.json();
       } catch {
         return json({ error: "Invalid JSON body" }, 400);
+      }
+      // X-Base-Rev が付いていれば、クラウドの版がそれと同じときだけ書き込む。
+      // 古い画面が新しい内容を丸ごと上書きしないため。付けないアプリは今まで通り。
+      const baseHeader = request.headers.get("X-Base-Rev");
+      if (baseHeader !== null) {
+        const baseRev = Number(baseHeader) || 0;
+        const rev = Math.max(Date.now(), baseRev + 1);
+        const result = baseRev === 0
+          ? await env.DB.prepare(
+              `INSERT INTO app_data (app, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(app) DO NOTHING`
+            ).bind(app, JSON.stringify(body), rev).run()
+          : await env.DB.prepare(
+              `UPDATE app_data SET json = ?, updated_at = ? WHERE app = ? AND updated_at = ?`
+            ).bind(JSON.stringify(body), rev, app, baseRev).run();
+        if (!result.meta.changes) return json({ error: "Conflict" }, 409);
+        return json({ ok: true, updated_at: rev });
       }
       const now = Date.now();
       await env.DB.prepare(

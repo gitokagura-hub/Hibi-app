@@ -1,5 +1,6 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { reconcileOnStartup, saveCloud } from "./cloudSync";
+import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import { versionedRemote } from "./cloudSync";
+import { createLedgerSync, idbStorage } from "./ledgerSync";
 import { scheduleAutoBackup } from "./driveAutoBackup";
 import { backupNamedDataToDrive } from "./googleDrive";
 
@@ -10,11 +11,10 @@ import { backupNamedDataToDrive } from "./googleDrive";
  * 定価と卸価格は小林醸造との取り決めで固定のため、商品マスタに持たせ、
  * 個々の仕入・販売行では編集させない。
  *
- * 保存先はこのブラウザのlocalStorage。Daily Brainsのクラウド保存とは
- * 別の独立したアプリのため、今はここに閉じている。
+ * 保存先はクラウド(D1)と、この端末の中(IndexedDB)。同期のしかたは ledgerSync.js。
  */
 
-const STORAGE_KEY = "ledger-data-v1";
+const STORAGE_KEY = "ledger-data-v1"; // 以前の保存場所。初回の読み込みにだけ使う。
 
 function uid() {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -112,43 +112,33 @@ function normalize(d) {
 
 const LedgerContext = createContext(null);
 
-// クラウドが空かどうかの判定。商品が1件も無ければ「空」とみなす
-// (仕入・販売だけあって商品が無い状態は通常起きないため、これで足りる)。
-function isEmpty(d) {
-  return !d || !Array.isArray(d.products) || d.products.length === 0;
+// 同期の本体は画面の外に一つだけ持つ。Homeへ戻っても送り直しが続くように。
+const sync = createLedgerSync({
+  remote: versionedRemote("ledger"),
+  storage: idbStorage,
+  normalize,
+  // 他のアプリと同じくDriveにも出す。D1だけだと復元先が一つしか無い。
+  onChange: (data) => scheduleAutoBackup("ledger", data, (d) =>
+    backupNamedDataToDrive("ledger-backup.json", "hibi-drive-ledger-file-id", d)
+  ),
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => sync.refresh());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") sync.refresh();
+  });
 }
 
 export function LedgerProvider({ children }) {
-  const [data, setData] = useState(() => normalize(loadData()));
-  const hydrated = useRef(false); // 起動時のクラウド照合が終わるまで、上書き保存を待つ
+  const { data, ready, unsaved } = useSyncExternalStore(sync.subscribe, sync.getSnapshot);
+  const setData = sync.update;
 
-  // 起動時、クラウドと端末内のデータを照合する。他の端末で更新していれば
-  // それを取り込み、クラウドがまだ空(初回)なら端末内のデータをそのまま
-  // アップロードして守る(Daily Brains/Sukimaと同じ仕組み)。
-  useEffect(() => {
-    reconcileOnStartup("ledger", loadData(), isEmpty).then((resolved) => {
-      setData(normalize(resolved));
-      hydrated.current = true;
-    });
-  }, []);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch {}
-    // 起動直後、まだクラウドと照合していない状態でここに来ると、
-    // 初期値(空)をクラウドへ送って他端末のデータを消しかねないため待つ。
-    if (!hydrated.current) return;
-    saveCloud("ledger", data).catch(() => {});
-    // 他のアプリと同じくDriveにも出す。D1だけだと復元先が一つしか無い。
-    scheduleAutoBackup("ledger", data, (d) =>
-      backupNamedDataToDrive("ledger-backup.json", "hibi-drive-ledger-file-id", d)
-    );
-  }, [data]);
+  useEffect(() => { sync.start(loadData()); }, []);
 
   // バックアップから丸ごと戻す。足りない項目は初期値で埋める。
   function replaceAllData(restored) {
-    setData(normalize({
+    setData(() => ({
       products: [], purchases: [], sales: [], stockCounts: {}, costs: [], saleCosts: [],
       ...(restored || {}),
     }));
@@ -234,8 +224,11 @@ export function LedgerProvider({ children }) {
     }));
   }
 
+  // 端末に残した分を読む一瞬だけ待つ。読む前の空の内容を触らせないため。
+  if (!ready) return <div className="min-h-screen bg-app-bg" />;
+
   const value = {
-    data,
+    data, unsaved, retrySync: sync.refresh,
     addProduct, updateProduct, deleteProduct,
     addPurchase, updatePurchase, deletePurchase,
     addSale, updateSale, deleteSale,
